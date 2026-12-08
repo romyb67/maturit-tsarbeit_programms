@@ -1,0 +1,356 @@
+from pathlib import Path
+import sys
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+from matplotlib.ticker import PercentFormatter, FuncFormatter, LogLocator, NullFormatter
+
+TICKERS = {'SPY': 'S&P 500', 'GLD': 'Gold', 'BTC-USD': 'Bitcoin'}
+ASSETS = list(TICKERS.values())
+BASE_WEIGHTS = np.array([.50, .30, .20])
+START = '2015-01-01'
+TEST_START = '2023-01-01'
+END_EXCLUSIVE = '2026-10-03'
+START_CAPITAL = 100_000
+FEE = 0.0005
+SLIPPAGE = 0.0005
+COST_RATE = FEE + SLIPPAGE
+GUARDRAIL = 0.15
+GUARDRAIL_BACK = 0.10
+FIRST_MODEL_YEAR = 2017
+MIN_TRAIN_ROWS = 100
+RATE_TICKER = '^IRX'
+HIT_WEEKS = 4
+
+FOLDER = Path(__file__).resolve().parent
+DATA_DIR = FOLDER / 'data'
+RESULTS = FOLDER / 'results'
+RESULT_DATA = RESULTS / 'data'
+PRICE_FILE = DATA_DIR / 'prices_weekly.csv'
+RATE_FILE = DATA_DIR / 'rate_weekly.csv'
+
+DEMO = '--demo' in sys.argv
+NEW = '--new' in sys.argv
+QUICK = '--quick' in sys.argv
+RANDOM_RUNS = 20 if QUICK else 200
+BOOT_DRAWS = 500 if QUICK else 5000
+
+_y0, _yt, _ye = pd.Timestamp(START).year, pd.Timestamp(TEST_START).year, pd.Timestamp(END_EXCLUSIVE).year
+PERIODS = {'IS': f'In-sample {_y0}–{_yt - 1}',
+           'OOS': f'Out-of-sample {_yt}–{_ye}',
+           'FS': f'Full sample {_y0}–{_ye}'}
+
+ASSET_COLORS = {'S&P 500': '#2b6cb0', 'Gold': '#d69e2e', 'Bitcoin': '#dd6b20'}
+COLORS = {'M0': '#718096', 'Q1': '#2f855a', 'Q2': '#c53030', 'Q3': '#2c7a7b', 'Q4': '#b7791f',
+          'rule': '#805ad5'}
+NAMES = {'M0': 'M0 Buy & Hold', 'Q1': 'Q1 Monthly rebalancing', 'Q2': 'Q2 ML timing',
+         'Q3': 'Q3 ML weights', 'Q4': 'Q4 ML weights + timing'}
+NAMES.update({'Q1G': 'Q1 + guardrail (control)', 'Q3G': 'Q3 + guardrail (control)'})
+PREFIX = {'M0': 'model0', 'Q1': 'quadrant1', 'Q2': 'quadrant2', 'Q3': 'quadrant3', 'Q4': 'quadrant4',
+          'Q1G': 'quadrant1_guardrail', 'Q3G': 'quadrant3_guardrail'}
+INPUT = {}
+
+
+def check_prices(prices, full_range=False):
+    prices = prices.sort_index()
+    if list(prices.columns) != ASSETS:
+        raise ValueError('Unexpected asset columns.')
+    if prices.isna().any().any() or (prices <= 0).any().any():
+        raise ValueError('Missing or non-positive prices.')
+    if not (prices.index.weekday == 4).all():
+        raise ValueError('Weekly prices must be dated on Fridays.')
+    if (prices.index.to_series().diff().dropna() != pd.Timedelta(days=7)).any():
+        raise ValueError('Weekly prices have gaps.')
+    if full_range:
+        first = pd.Timestamp(START) + pd.offsets.Week(weekday=4)
+        last = pd.Timestamp(END_EXCLUSIVE) - pd.offsets.Week(weekday=4)
+        if prices.index[0] != first or prices.index[-1] != last:
+            raise ValueError(f'Price file covers {prices.index[0].date()}–{prices.index[-1].date()}, '
+                             f'expected {first.date()}–{last.date()}. Use --new.')
+    return prices
+
+
+def _limit(prices):
+    prices = prices.loc[(prices.index >= START) & (prices.index < END_EXCLUSIVE)]
+    return check_prices(prices, full_range=True)
+
+
+def load_prices():
+    if DEMO:
+        rng = np.random.default_rng(42)
+        dates = pd.date_range('2015-01-02', '2026-10-02', freq='W-FRI')
+        r = rng.normal([.002, .001, .006], [.022, .020, .09], (len(dates), 3))
+        return _limit(pd.DataFrame(100 * np.exp(np.cumsum(r, axis=0)), index=dates, columns=ASSETS))
+    if PRICE_FILE.exists() and not NEW:
+        return _limit(pd.read_csv(PRICE_FILE, index_col=0, parse_dates=True))
+    import yfinance as yf
+    raw = yf.download(list(TICKERS), start=START, end=END_EXCLUSIVE, auto_adjust=True,
+                      progress=False, threads=False)
+    if raw.empty:
+        raise ValueError('Yahoo Finance returned no data.')
+    weekly = raw['Close'][list(TICKERS)].rename(columns=TICKERS).resample('W-FRI').last()
+    weekly = _limit(weekly.loc[weekly.index < END_EXCLUSIVE])
+    DATA_DIR.mkdir(exist_ok=True)
+    weekly.to_csv(PRICE_FILE)
+    print(f'Prices downloaded and saved in {PRICE_FILE.name}')
+    return weekly
+
+
+def load_rate(prices):
+    if DEMO:
+        year = prices.index.year
+        annual = pd.Series(np.select([year <= 2017, year <= 2019, year <= 2021], [.005, .02, .002], .045),
+                           index=prices.index)
+    elif RATE_FILE.exists() and not NEW:
+        annual = pd.read_csv(RATE_FILE, index_col=0, parse_dates=True).iloc[:, 0]
+    else:
+        import yfinance as yf
+        raw = yf.download(RATE_TICKER, start=START, end=END_EXCLUSIVE, auto_adjust=False,
+                          progress=False, threads=False)
+        close = raw['Close']
+        close = close.iloc[:, 0] if isinstance(close, pd.DataFrame) else close
+        annual = (close / 100).resample('W-FRI').last().reindex(prices.index).ffill().bfill()
+        annual.name = 'rate p.a. (^IRX)'
+        DATA_DIR.mkdir(exist_ok=True)
+        annual.to_frame().to_csv(RATE_FILE)
+    annual = annual.reindex(prices.index)
+    if annual.isna().any() or (annual < -0.01).any() or (annual > 0.2).any():
+        raise ValueError('Interest rate file incomplete or invalid – use --new.')
+    return (1 + annual) ** (1 / 52) - 1
+
+
+def load_data():
+    prices = load_prices()
+    rate = load_rate(prices)
+    print('DATA: ' + ('SIMULATED – NOT for the thesis!' if DEMO else
+                      'Yahoo Finance, adjusted weekly closes (dividends included)'))
+    RESULT_DATA.mkdir(parents=True, exist_ok=True)
+    INPUT['fingerprint'] = fingerprint(prices, rate)
+    return prices, rate
+
+
+def fingerprint(prices, rate):
+    import hashlib
+    text = prices.round(8).to_csv() + rate.round(12).to_csv()
+    return hashlib.md5(text.encode()).hexdigest()[:12]
+
+
+def split_periods(prices):
+    test = pd.Timestamp(TEST_START)
+    return {'IS': prices.loc[prices.index < test], 'OOS': prices.loc[prices.index >= test], 'FS': prices}
+
+
+def buy_and_hold(prices):
+    amounts = prices.div(prices.iloc[0]).mul(BASE_WEIGHTS * START_CAPITAL)
+    value = amounts.sum(axis=1)
+    return {'value': value, 'weights': amounts.div(value, axis=0), 'trades': pd.DataFrame()}
+
+
+def metrics(value, rate, trades=None):
+    r = value.pct_change().dropna()
+    years = (value.index[-1] - value.index[0]).days / 365.25
+    excess = r - rate.shift(1).reindex(r.index)
+    downside = np.sqrt(np.mean(np.minimum(excess.to_numpy(), 0) ** 2)) * np.sqrt(52)
+    cagr = (value.iloc[-1] / START_CAPITAL) ** (1 / years) - 1
+    max_dd = (value / value.cummax() - 1).min()
+    n = 0 if trades is None or trades.empty else len(trades)
+    return {'Total return (%)': (value.iloc[-1] / START_CAPITAL - 1) * 100,
+            'Annual return (%)': cagr * 100,
+            'Volatility (%)': r.std(ddof=1) * np.sqrt(52) * 100,
+            'Max drawdown (%)': max_dd * 100,
+            'Sharpe ratio': excess.mean() / excess.std(ddof=1) * np.sqrt(52),
+            'Sortino ratio': excess.mean() * 52 / downside,
+            'Calmar ratio': cagr / abs(max_dd),
+            'Rebalancings': n,
+            'Trades per year': n / years,
+            'Hit rate (%)': (trades['pays'].mean() * 100 if n and 'pays' in trades and trades['pays'].notna().any()
+                             else np.nan),
+            'by guardrail': int((trades['reason'] == 'guardrail').sum()) if n else 0,
+            'Turnover p.a. (%)': trades['turnover'].sum() / years * 100 if n else 0.0,
+            'Trading costs (USD)': trades['costs_usd'].sum() if n else 0.0,
+            'Final value (USD)': value.iloc[-1]}
+
+
+def sharpe(value, rate):
+    r = value.pct_change().dropna()
+    excess = r - rate.shift(1).reindex(r.index)
+    return excess.mean() / excess.std(ddof=1) * np.sqrt(52)
+
+
+def usd(x):
+    return f'{x:,.0f}'.replace(',', "'")
+
+
+TABLE_ROWS = [('Total return (%)', '{:.2f}', +1), ('Annual return (%)', '{:.2f}', +1), ('Volatility (%)', '{:.2f}', -1),
+              ('Max drawdown (%)', '{:.2f}', +1), ('Sharpe ratio', '{:.2f}', +1),
+              ('Rebalancings', '{:.0f}', 0), ('Trades per year', '{:.1f}', 0),
+              ('Hit rate (%)', '{:.0f}', +1), ('Trading costs (USD)', 'usd', 0),
+              ('Final value (USD)', 'usd', +1)]
+
+
+def fmt(x, form):
+    if isinstance(x, str):
+        return x
+    if isinstance(x, float) and np.isnan(x):
+        return '–'
+    return usd(x) if form == 'usd' else form.format(x)
+
+
+MONEY = FuncFormatter(lambda x, _: f'{x / 1e6:.1f} M' if x >= 1e6 else f'{x / 1000:,.0f}k'.replace(',', "'"))
+
+
+def style(ax):
+    ax.grid(alpha=.25)
+    for side in ['top', 'right']:
+        ax.spines[side].set_visible(False)
+
+
+def log_axis(ax, formatter=MONEY):
+    ax.set_yscale('log')
+    ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1, 1.5, 2, 3, 5, 7)))
+    ax.yaxis.set_major_formatter(formatter)
+    ax.yaxis.set_minor_formatter(NullFormatter())
+
+
+def test_line(ax, text=True):
+    ax.axvline(pd.Timestamp(TEST_START), color='black', ls=':', lw=1)
+    if text:
+        ax.text(pd.Timestamp(TEST_START), 1.0, ' test →', transform=ax.get_xaxis_transform(),
+                fontsize=8.5, va='top')
+
+
+def composition(ax, weights, title):
+    ax.stackplot(weights.index, *[weights[a] for a in ASSETS], labels=ASSETS,
+                 colors=[ASSET_COLORS[a] for a in ASSETS], alpha=.9)
+    for y in [.5, .8]:
+        ax.axhline(y, color='white', lw=1.1, ls='--')
+    ax.set_ylim(0, 1)
+    ax.set_xlim(weights.index[0], weights.index[-1])
+    ax.yaxis.set_major_formatter(PercentFormatter(1.0))
+    ax.set_ylabel('Share of portfolio')
+    ax.set_title(title, loc='left', fontsize=10.5, fontweight='bold')
+    for side in ['top', 'right']:
+        ax.spines[side].set_visible(False)
+
+
+def table_png(table, directions, path, note, color):
+    groups = list(dict.fromkeys(p for p, _ in table.columns))
+    cols = list(table.columns)
+    n_rows = len(table)
+    label_in = 3.3
+    fig_w = max(8.5, label_in + 1.25 * len(cols))
+    fig, ax = plt.subplots(figsize=(fig_w, .36 * (n_rows + 4)))
+    ax.set_xlim(0, 1)
+    ax.set_ylim(n_rows + 2.6, -.95)
+    ax.axis('off')
+    left = label_in / fig_w
+    width = (1 - left) / len(cols)
+    for i, g in enumerate(groups):
+        idx = [k for k, c in enumerate(cols) if c[0] == g]
+        x0 = left + idx[0] * width
+        ax.add_patch(plt.Rectangle((x0 + .003, -.9), width * len(idx) - .006, 2.15, color=color,
+                                   alpha=.10 + .08 * i, lw=0))
+        ax.text(x0 + width * len(idx) / 2, -.2, PERIODS.get(g, g).replace(' 20', '\n20', 1), ha='center', va='center',
+                fontsize=9.5, fontweight='bold')
+        for k in idx:
+            ax.text(left + (k + .92) * width, .85, cols[k][1], ha='right', va='center', fontsize=9,
+                    fontweight='bold', color='#4a5568')
+    ax.plot([0, 1], [1.35, 1.35], color='black', lw=1)
+    for r, (row, values) in enumerate(table.iterrows()):
+        y = r + 2
+        ax.text(.01, y, row, fontsize=9.5, va='center')
+        best = set()
+        d = directions.get(row, 0)
+        for g in groups:
+            idx = [k for k, c in enumerate(cols) if c[0] == g]
+            nums = [_num(values.iloc[k]) for k in idx]
+            if d and None not in nums and len(set(nums)) > 1:
+                best.add(idx[int(np.argmax([v * d for v in nums]))])
+        for k in range(len(cols)):
+            ax.text(left + (k + .92) * width, y, values.iloc[k], ha='right', va='center', fontsize=9.5,
+                    fontweight='bold' if k in best else 'normal')
+        ax.plot([0, 1], [y + .5, y + .5], color='#e2e8f0', lw=.6)
+    ax.plot([0, 1], [n_rows + 1.5, n_rows + 1.5], color='black', lw=1)
+    ax.text(.01, n_rows + 2.2, note, fontsize=7.8, color='#4a5568', va='center')
+    fig.savefig(path, dpi=200, bbox_inches='tight')
+    plt.close(fig)
+
+
+def _num(text):
+    try:
+        return float(str(text).replace("'", ''))
+    except ValueError:
+        return None
+
+
+def save_runs(short, results):
+    for key, res in results.items():
+        res['value'].rename(short).to_frame().to_csv(RESULT_DATA / f'{PREFIX[short]}_values_{key}.csv')
+        res['trades'].to_csv(RESULT_DATA / f'{PREFIX[short]}_trades_{key}.csv', index=False)
+    (RESULT_DATA / f'{PREFIX[short]}_input.txt').write_text(INPUT.get('fingerprint', '?'))
+
+
+def figure_weights(bh):
+    fig, ax = plt.subplots(figsize=(12, 4.2))
+    composition(ax, bh['weights'], f'M0: weights drift without rebalancing – {PERIODS["FS"]} '
+                                     '(dashed: start weights 50 % and 80 %)')
+    test_line(ax)
+    ax.legend(loc='upper left', ncol=3, fontsize=9, framealpha=.9)
+    ax.set_xlabel('Date')
+    fig.tight_layout()
+    fig.savefig(RESULTS / 'model0_A_weights.png', dpi=150)
+    plt.close(fig)
+
+
+def figure_value(bh, prices):
+    fig, (left, right) = plt.subplots(1, 2, figsize=(13, 4.6))
+    left.plot(bh['value'], color=COLORS['M0'], lw=1.6, label='Buy & Hold 50/30/20')
+    log_axis(left)
+    left.set_title('Portfolio value (start 100\'000 USD, log scale)', loc='left', fontsize=10.5,
+                   fontweight='bold')
+    left.set_ylabel('USD')
+    left.legend(loc='upper left')
+    index = prices.div(prices.iloc[0]) * 100
+    for a in ASSETS:
+        right.plot(index[a], color=ASSET_COLORS[a], lw=1.3, label=a)
+    log_axis(right, FuncFormatter(lambda x, _: f'{x:,.0f}'.replace(',', "'")))
+    right.set_title('The three assets (start = 100, log scale)', loc='left', fontsize=10.5,
+                    fontweight='bold')
+    right.legend(loc='upper left')
+    for ax in (left, right):
+        test_line(ax)
+        style(ax)
+    fig.suptitle(f'M0 Buy & Hold – {PERIODS["FS"]}', fontsize=12)
+    fig.tight_layout()
+    fig.savefig(RESULTS / 'model0_B_value.png', dpi=150)
+    plt.close(fig)
+
+
+def main():
+    prices, rate = load_data()
+    periods = split_periods(prices)
+    bh = {key: buy_and_hold(p) for key, p in periods.items()}
+
+    table = pd.DataFrame({key: {label: fmt(metrics(bh[key]['value'], rate)[label], form)
+                                for label, form, _ in TABLE_ROWS[:5] + TABLE_ROWS[-1:]}
+                          for key in PERIODS})
+    table.columns = pd.MultiIndex.from_tuples([(k, 'B&H') for k in table.columns])
+    table.to_csv(RESULTS / 'model0_table.csv', encoding='utf-8-sig')
+    table_png(table, {}, RESULTS / 'model0_table.png',
+                'Buy & Hold without any trade. Every period starts with 100\'000 USD at 50/30/20. '
+                'Sharpe: excess return over 3-month US T-bills.', COLORS['M0'])
+    print('\n=== M0 Buy & Hold ===')
+    print(table.to_string())
+
+    figure_weights(bh['FS'])
+    figure_value(bh['FS'], prices)
+    save_runs('M0', bh)
+    w = bh['FS']['weights']
+    print(f'\nWeights at the end (FS): ' + ', '.join(f'{a} {w[a].iloc[-1]:.0%}' for a in ASSETS))
+    print(f'Highest Bitcoin weight: {w["Bitcoin"].max():.0%} on {w["Bitcoin"].idxmax().date()}')
+
+
+if __name__ == '__main__':
+    main()
