@@ -33,11 +33,6 @@ The folder `data` contains the weekly prices of the three assets from January 20
 a US interest rate, all downloaded from Yahoo Finance. The programs always use these saved prices, so
 they produce exactly the same results as in the thesis.
 
-## The results
-
-The folder `results` contains everything the programs produced: the tables and figures shown in the
-thesis and short reports with additional checks. Each file is named after the program that made it,
-for example `quadrant3_table.png` comes from `quadrant3.py`.
 
 ## Running the programs yourself
 
