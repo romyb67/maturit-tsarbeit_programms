@@ -38,4 +38,4 @@ they produce exactly the same results as in the thesis.
 
 You need Python and the packages listed in `requirements.txt`. Run the programs in the order above,
 from `model0.py` to `appendix_tests.py`, because the later programs use the results of the earlier
-ones. The results then appear in the `results` folder.
+ones. 
